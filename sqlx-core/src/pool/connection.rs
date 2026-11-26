@@ -304,6 +304,12 @@ impl<DB: Database> Floating<DB, Live<DB>> {
             }
         }
 
+        // nothing queued or unread and no transaction open: the ping below would flush nothing
+        if !self.guard.pool.options.ping_quiescent_on_release && self.raw.is_quiescent() {
+            self.release();
+            return true;
+        }
+
         // test the connection on-release to ensure it is still viable,
         // and flush anything time-sensitive like transaction rollbacks
         // if an Executor future/stream is dropped during an `.await` call, the connection

@@ -38,6 +38,10 @@ pub struct PgStream {
     pub(crate) parameter_statuses: BTreeMap<String, String>,
 
     pub(crate) server_version_num: Option<u32>,
+
+    // a message was written since the last `ReadyForQuery` arrived: the conversation is not at
+    // rest, whatever the `ReadyForQuery` count says (COPY and an unanswered Parse skip it)
+    pub(crate) unanswered: bool,
 }
 
 impl PgStream {
@@ -54,11 +58,13 @@ impl PgStream {
             notifications: None,
             parameter_statuses: BTreeMap::default(),
             server_version_num: None,
+            unanswered: false,
         })
     }
 
     #[inline(always)]
     pub(crate) fn write_msg(&mut self, message: impl FrontendMessage) -> Result<(), Error> {
+        self.unanswered = true;
         self.write(EncodeMessage(message))
     }
 
@@ -79,7 +85,8 @@ impl PgStream {
     pub(crate) async fn recv_unchecked(&mut self) -> Result<ReceivedMessage, Error> {
         // NOTE: to not break everything, this should be cancel-safe;
         // DO NOT modify `buf` unless a full message has been read
-        self.inner
+        let message = self
+            .inner
             .try_read(|buf| {
                 // all packets in postgres start with a 5-byte header
                 // this header contains the message type and the total length of the message
@@ -115,7 +122,13 @@ impl PgStream {
 
                 Ok(ControlFlow::Break(ReceivedMessage { format, contents }))
             })
-            .await
+            .await?;
+
+        if let BackendMessageFormat::ReadyForQuery = message.format {
+            self.unanswered = false;
+        }
+
+        Ok(message)
     }
 
     // Get the next message from the server
