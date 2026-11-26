@@ -356,6 +356,10 @@ impl PgConnectOptions {
     /// lives on one server connection, and the pooler may run this connection's
     /// next transaction on another. Every execution then parses its statement again.
     ///
+    /// Parse (and Describe) end in Flush, not Sync, so Parse, Bind, Execute and the
+    /// closing Sync form one implicit transaction, which the pooler keeps on one
+    /// server connection. If Parse fails, a Sync follows before the error returns.
+    ///
     /// `describe` cannot `EXPLAIN` an unnamed statement, so it fails for queries
     /// whose column nullability it would infer that way. Leave this off for the
     /// query macros.

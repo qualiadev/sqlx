@@ -63,6 +63,9 @@ pub struct PgConnectionInner {
     // prepare every statement unnamed and cache none (`PgConnectOptions::unnamed_statements`)
     unnamed_statements: bool,
 
+    // an unnamed Parse ended in Flush, and its Bind and Sync are not written yet
+    pub(crate) pending_sync: bool,
+
     // cache user-defined types by id <-> info
     cache_type_info: HashMap<Oid, PgTypeInfo>,
     cache_type_oid: HashMap<UStr, Oid>,
@@ -86,6 +89,8 @@ impl PgConnection {
 
     // will return when the connection is ready for another query
     pub(crate) async fn wait_until_ready(&mut self) -> Result<(), Error> {
+        self.sync_unbound_parse();
+
         if !self.inner.stream.write_buffer_mut().is_empty() {
             self.inner.stream.flush().await?;
         }
@@ -99,6 +104,14 @@ impl PgConnection {
         }
 
         Ok(())
+    }
+
+    /// Ends an unnamed Parse whose Bind never followed (an error, or a dropped future),
+    /// so the server's replies to it drain up to the next ReadyForQuery.
+    fn sync_unbound_parse(&mut self) {
+        if self.inner.pending_sync {
+            self.write_sync();
+        }
     }
 
     async fn recv_ready_for_query(&mut self) -> Result<(), Error> {
@@ -128,6 +141,7 @@ impl PgConnection {
     /// Used for rolling back transactions and releasing advisory locks.
     #[inline(always)]
     pub(crate) fn queue_simple_query(&mut self, query: &str) -> Result<(), Error> {
+        self.sync_unbound_parse();
         self.inner.stream.write_msg(Query(query))?;
         self.inner.pending_ready_for_query_count += 1;
 

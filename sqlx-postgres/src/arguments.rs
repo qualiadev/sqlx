@@ -105,6 +105,18 @@ impl PgArguments {
         Ok(())
     }
 
+    // Look up the OIDs `apply_patches` fills in, so that it runs no query of its own
+    pub(crate) async fn resolve_type_holes(&self, conn: &mut PgConnection) -> Result<(), Error> {
+        for (_, kind) in &self.buffer.type_holes {
+            match kind {
+                HoleKind::Type { name } => conn.fetch_type_id_by_name(name).await?,
+                HoleKind::Array(array) => conn.fetch_array_type_id(array).await?,
+            };
+        }
+
+        Ok(())
+    }
+
     // Apply patches
     // This should only go out and ask postgres if we have not seen the type name yet
     pub(crate) async fn apply_patches(
