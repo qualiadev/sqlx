@@ -5,8 +5,10 @@
 
 ## q/fix/pg-unnamed-statements
 Status: not proposed upstream yet
-Two commits. `PgConnectOptions::unnamed_statements(bool)` prepares every statement
-as the unnamed statement and caches none. With it on, Parse (+ Describe) ends in
-Flush instead of Sync, so Parse, Bind, Execute and Sync share one implicit
-transaction and a pooler in transaction mode (PgBouncer, Supavisor) cannot run the
-Bind on another server connection. Off by default; off behaves as v0.8.6.
+Three commits. `PgConnectOptions::unnamed_statements(bool)` prepares every statement
+as the unnamed statement and caches none. With it on, a query with arguments sends
+Parse, Bind, Describe (portal), Execute and Sync in one write, the parameter types
+taken from the arguments: one implicit transaction, which a pooler in transaction
+mode (PgBouncer, Supavisor) keeps on one server connection, and one round trip.
+An argument with no type keeps Parse + Describe + Flush, then Bind + Execute + Sync.
+Off by default; off behaves as v0.8.6.
