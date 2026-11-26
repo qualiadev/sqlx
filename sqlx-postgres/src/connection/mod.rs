@@ -244,6 +244,17 @@ impl Connection for PgConnection {
     fn should_flush(&self) -> bool {
         !self.inner.stream.write_buffer().is_empty()
     }
+
+    #[doc(hidden)]
+    fn is_quiescent(&self) -> bool {
+        // A statement that failed on the wire never saw its `ReadyForQuery`, so a connection
+        // that broke under one is never quiescent.
+        !self.inner.stream.unanswered
+            && self.inner.stream.write_buffer().is_empty()
+            && self.inner.pending_ready_for_query_count == 0
+            && self.inner.transaction_depth == 0
+            && matches!(self.inner.transaction_status, TransactionStatus::Idle)
+    }
 }
 
 // Implement `AsMut<Self>` so that `PgConnection` can be wrapped in

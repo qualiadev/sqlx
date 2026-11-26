@@ -44,6 +44,7 @@ use std::time::{Duration, Instant};
 /// the perspectives of both API designer and consumer.
 pub struct PoolOptions<DB: Database> {
     pub(crate) test_before_acquire: bool,
+    pub(crate) ping_quiescent_on_release: bool,
     pub(crate) after_connect: Option<
         Arc<
             dyn Fn(&mut DB::Connection, PoolConnectionMetadata) -> BoxFuture<'_, Result<(), Error>>
@@ -94,6 +95,7 @@ impl<DB: Database> Clone for PoolOptions<DB> {
     fn clone(&self) -> Self {
         PoolOptions {
             test_before_acquire: self.test_before_acquire,
+            ping_quiescent_on_release: self.ping_quiescent_on_release,
             after_connect: self.after_connect.clone(),
             before_acquire: self.before_acquire.clone(),
             after_release: self.after_release.clone(),
@@ -147,6 +149,7 @@ impl<DB: Database> PoolOptions<DB> {
             before_acquire: None,
             after_release: None,
             test_before_acquire: true,
+            ping_quiescent_on_release: true,
             // A production application will want to set a higher limit than this.
             max_connections: 10,
             min_connections: 0,
@@ -319,6 +322,28 @@ impl<DB: Database> PoolOptions<DB> {
     /// Get whether `test_before_acquire` is currently set.
     pub fn get_test_before_acquire(&self) -> bool {
         self.test_before_acquire
+    }
+
+    /// If false, a connection going back to the pool is pinged only when it has work
+    /// outstanding: a dropped transaction's `ROLLBACK` or an advisory lock's release still
+    /// queued, rows or a `ReadyForQuery` still unread, or a transaction still open. The ping
+    /// sends that work and waits for it, as it always has, and closes a connection that fails
+    /// it. A connection that ran its last statement to completion goes back without the
+    /// round trip, and a connection that broke after that fails its next statement instead,
+    /// which leaves it with work outstanding, so its own release pings and closes it.
+    ///
+    /// Only drivers that track this (Postgres) skip anything; others ping every connection.
+    /// [`after_release`][Self::after_release] runs either way.
+    ///
+    /// Defaults to `true`: every connection is pinged on release.
+    pub fn ping_quiescent_on_release(mut self, ping: bool) -> Self {
+        self.ping_quiescent_on_release = ping;
+        self
+    }
+
+    /// Get whether `ping_quiescent_on_release` is currently set.
+    pub fn get_ping_quiescent_on_release(&self) -> bool {
+        self.ping_quiescent_on_release
     }
 
     /// If set to `true`, calls to `acquire()` are fair and connections  are issued
@@ -591,6 +616,7 @@ impl<DB: Database> Debug for PoolOptions<DB> {
             .field("max_lifetime", &self.max_lifetime)
             .field("idle_timeout", &self.idle_timeout)
             .field("test_before_acquire", &self.test_before_acquire)
+            .field("ping_quiescent_on_release", &self.ping_quiescent_on_release)
             .finish()
     }
 }

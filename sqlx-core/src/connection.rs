@@ -160,6 +160,17 @@ pub trait Connection: Send {
     #[doc(hidden)]
     fn should_flush(&self) -> bool;
 
+    /// Whether the connection sits between statements with nothing queued, nothing left to
+    /// read and no transaction open, so a [`Pool`][crate::pool::Pool] that set
+    /// [`ping_quiescent_on_release(false)`][crate::pool::PoolOptions::ping_quiescent_on_release]
+    /// can take it back without [`ping`][Self::ping].
+    ///
+    /// `false` unless the driver can tell, which keeps the ping.
+    #[doc(hidden)]
+    fn is_quiescent(&self) -> bool {
+        false
+    }
+
     /// Establish a new database connection.
     ///
     /// A value of [`Options`][Self::Options] is parsed from the provided connection string. This parsing
