@@ -19,7 +19,7 @@ use futures_core::Stream;
 use futures_util::TryStreamExt;
 use sqlx_core::arguments::Arguments;
 use sqlx_core::Either;
-use std::{borrow::Cow, pin::pin, sync::Arc};
+use std::{borrow::Cow, collections::VecDeque, pin::pin, sync::Arc};
 
 async fn prepare(
     conn: &mut PgConnection,
@@ -139,9 +139,7 @@ async fn prepare_before_bind(
 
     // looking up a type this connection has not seen is a query of its own, which would
     // replace the unnamed statement: end this sequence, look the types up, then parse again
-    let known = |oid: &Oid| {
-        PgTypeInfo::try_from_oid(*oid).is_some() || conn.inner.cache_type_info.contains_key(oid)
-    };
+    let known = |oid: &Oid| conn.knows_type(*oid);
     let lookups = !parameters.types.iter().all(known)
         || rows
             .as_ref()
@@ -260,6 +258,32 @@ impl PgConnection {
         self.inner.pending_sync = false;
     }
 
+    /// The parameter OIDs Parse names for these arguments, looked up now if need be. `None` if
+    /// one is unspecified (0): only the server's ParameterDescription then gives its type.
+    async fn resolve_parameter_types(
+        &mut self,
+        arguments: &PgArguments,
+    ) -> Result<Option<Vec<Oid>>, Error> {
+        let mut oids = Vec::with_capacity(arguments.types.len());
+
+        for ty in &arguments.types {
+            let oid = self.resolve_type_id(&ty.0).await?;
+
+            if oid == Oid(0) {
+                return Ok(None);
+            }
+
+            oids.push(oid);
+        }
+
+        Ok(Some(oids))
+    }
+
+    /// Whether a column of this type decodes without a lookup, which is a query of its own.
+    fn knows_type(&self, oid: Oid) -> bool {
+        PgTypeInfo::try_from_oid(oid).is_some() || self.inner.cache_type_info.contains_key(&oid)
+    }
+
     async fn get_or_prepare<'a>(
         &mut self,
         sql: &str,
@@ -307,6 +331,7 @@ impl PgConnection {
         self.wait_until_ready().await?;
 
         let mut metadata: Arc<PgStatementMetadata>;
+        let mut one_flight = false;
 
         let format = if let Some(mut arguments) = arguments {
             // Check this before we write anything to the stream.
@@ -322,7 +347,7 @@ impl PgConnection {
                 )
             })?;
 
-            // with unnamed statements, Parse ends in Flush and Bind follows in the same sequence
+            // with unnamed statements, Bind follows Parse in the same sequence
             let bind_follows = self.inner.unnamed_statements;
 
             if bind_follows {
@@ -330,34 +355,73 @@ impl PgConnection {
                 arguments.resolve_type_holes(self).await?;
             }
 
-            // prepare the statement if this our first time executing it
-            // always return the statement ID here
-            let (statement, metadata_) = self
-                .get_or_prepare(
-                    query,
-                    &arguments.types,
-                    persistent,
-                    metadata_opt,
-                    bind_follows,
-                )
-                .await?;
-
-            metadata = metadata_;
-
-            // patch holes created during encoding
-            arguments.apply_patches(self, &metadata.parameters).await?;
-
-            if bind_follows {
-                // a Sync since Parse may have moved us to another server connection
-                if !self.inner.pending_sync {
-                    return Err(err_protocol!(
-                        "unnamed statement was synced before its Bind: {query:?}"
-                    ));
-                }
+            // one flight: Parse, Bind, Describe, Execute and Sync leave in one write, with the
+            // parameter types taken from the arguments instead of a Describe of the statement
+            let param_types = if bind_follows {
+                self.resolve_parameter_types(&arguments).await?
             } else {
-                // consume messages till `ReadyForQuery` before bind and execute
+                None
+            };
+            one_flight = param_types.is_some();
+
+            let statement = if let Some(param_types) = param_types {
+                // the parameter types a Describe would report are the ones Parse names
+                let parameters = if arguments.has_patches() {
+                    self.handle_parameter_description(ParameterDescription {
+                        types: param_types.iter().copied().collect(),
+                    })
+                    .await?
+                } else {
+                    Vec::new()
+                };
+
+                // patch holes created during encoding
+                arguments.apply_patches(self, &parameters).await?;
+
                 self.wait_until_ready().await?;
-            }
+
+                self.inner.stream.write_msg(Parse {
+                    param_types: &param_types,
+                    query,
+                    statement: StatementId::UNNAMED,
+                })?;
+
+                // the portal's RowDescription replaces this before the first row
+                metadata = metadata_opt.unwrap_or_default();
+
+                StatementId::UNNAMED
+            } else {
+                // prepare the statement if this our first time executing it
+                // always return the statement ID here
+                let (statement, metadata_) = self
+                    .get_or_prepare(
+                        query,
+                        &arguments.types,
+                        persistent,
+                        metadata_opt,
+                        bind_follows,
+                    )
+                    .await?;
+
+                metadata = metadata_;
+
+                // patch holes created during encoding
+                arguments.apply_patches(self, &metadata.parameters).await?;
+
+                if bind_follows {
+                    // a Sync since Parse may have moved us to another server connection
+                    if !self.inner.pending_sync {
+                        return Err(err_protocol!(
+                            "unnamed statement was synced before its Bind: {query:?}"
+                        ));
+                    }
+                } else {
+                    // consume messages till `ReadyForQuery` before bind and execute
+                    self.wait_until_ready().await?;
+                }
+
+                statement
+            };
 
             // bind to attach the arguments to the statement and create a portal
             self.inner.stream.write_msg(Bind {
@@ -368,6 +432,13 @@ impl PgConnection {
                 params: &arguments.buffer,
                 result_formats: &[PgValueFormat::Binary],
             })?;
+
+            if one_flight {
+                // the portal's RowDescription comes back ahead of its rows, in the same reply
+                self.inner
+                    .stream
+                    .write_msg(message::Describe::Portal(PortalId::UNNAMED))?;
+            }
 
             // executes the portal up to the passed limit
             // the protocol-level limit acts nearly identically to the `LIMIT` in SQL
@@ -414,8 +485,17 @@ impl PgConnection {
         self.inner.stream.flush().await?;
 
         Ok(try_stream! {
+            // the rest of a one-flight reply, read ahead to its end (see RowDescription)
+            let mut held = VecDeque::new();
+            let mut reply_read = false;
+
             loop {
-                let message = self.inner.stream.recv().await?;
+                let message = match held.pop_front() {
+                    Some(message) => message,
+                    // its ReadyForQuery was handled when the reply was read ahead
+                    None if reply_read => break,
+                    None => self.inner.stream.recv().await?,
+                };
 
                 match message.format {
                     BackendMessageFormat::BindComplete
@@ -453,9 +533,35 @@ impl PgConnection {
                     BackendMessageFormat::PortalSuspended => {}
 
                     BackendMessageFormat::RowDescription => {
+                        let desc: RowDescription = message.decode()?;
+
+                        // a result type this connection has not seen needs a lookup, a query of
+                        // its own, which can only run after this reply: read the reply to its
+                        // end first and hold its rows until the types are known
+                        let fetch = one_flight
+                            && !desc
+                                .fields
+                                .iter()
+                                .all(|field| self.knows_type(field.data_type_id));
+
+                        if fetch {
+                            loop {
+                                let message = self.inner.stream.recv().await?;
+
+                                if message.format == BackendMessageFormat::ReadyForQuery {
+                                    self.handle_ready_for_query(message)?;
+                                    break;
+                                }
+
+                                held.push_back(message);
+                            }
+
+                            reply_read = true;
+                        }
+
                         // indicates that a *new* set of rows are about to be returned
                         let (columns, column_names) = self
-                            .handle_row_description(Some(message.decode()?), false)
+                            .handle_row_description(Some(desc), fetch)
                             .await?;
 
                         metadata = Arc::new(PgStatementMetadata {

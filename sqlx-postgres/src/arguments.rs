@@ -105,6 +105,10 @@ impl PgArguments {
         Ok(())
     }
 
+    pub(crate) fn has_patches(&self) -> bool {
+        !self.buffer.patches.is_empty()
+    }
+
     // Look up the OIDs `apply_patches` fills in, so that it runs no query of its own
     pub(crate) async fn resolve_type_holes(&self, conn: &mut PgConnection) -> Result<(), Error> {
         for (_, kind) in &self.buffer.type_holes {
