@@ -356,9 +356,18 @@ impl PgConnectOptions {
     /// lives on one server connection, and the pooler may run this connection's
     /// next transaction on another. Every execution then parses its statement again.
     ///
-    /// Parse (and Describe) end in Flush, not Sync, so Parse, Bind, Execute and the
-    /// closing Sync form one implicit transaction, which the pooler keeps on one
-    /// server connection. If Parse fails, a Sync follows before the error returns.
+    /// A query with arguments sends Parse, Bind, Describe (of the portal), Execute and
+    /// Sync in one write: one implicit transaction, which the pooler keeps on one server
+    /// connection, and one round trip, as for a cached named statement. Parse names the
+    /// parameter types from the arguments; types looked up by name are looked up first.
+    /// A result type this connection has not seen is looked up after the reply, whose
+    /// rows are held in memory until then; the type is cached for the next time.
+    ///
+    /// `prepare` and `describe` send Parse and Describe, then Sync, and wait for the
+    /// description. An argument with no type (OID 0) falls back to Parse and Describe
+    /// ending in Flush, then Bind, Execute and Sync: two round trips, the Bind still in
+    /// the Parse's implicit transaction. If Parse fails, a Sync follows before the error
+    /// returns.
     ///
     /// `describe` cannot `EXPLAIN` an unnamed statement, so it fails for queries
     /// whose column nullability it would infer that way. Leave this off for the
