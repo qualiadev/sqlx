@@ -174,6 +174,9 @@ impl PgConnection {
         // a statement object
         metadata: Option<Arc<PgStatementMetadata>>,
     ) -> Result<(StatementId, Arc<PgStatementMetadata>), Error> {
+        // With `unnamed_statements`, nothing is named and nothing enters the cache.
+        let persistent = persistent && !self.inner.unnamed_statements;
+
         if let Some(statement) = self.inner.cache_statement.get_mut(sql) {
             return Ok((*statement).clone());
         }
