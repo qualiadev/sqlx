@@ -8,6 +8,7 @@ use crate::message::{
     ParseComplete, Query, RowDescription,
 };
 use crate::statement::PgStatementMetadata;
+use crate::types::Oid;
 use crate::{
     statement::PgStatement, PgArguments, PgConnection, PgQueryResult, PgRow, PgTypeInfo,
     PgValueFormat, Postgres,
@@ -26,6 +27,8 @@ async fn prepare(
     parameters: &[PgTypeInfo],
     metadata: Option<Arc<PgStatementMetadata>>,
     persistent: bool,
+    // the caller writes Bind, Execute and Sync as soon as this returns
+    bind_follows: bool,
 ) -> Result<(StatementId, Arc<PgStatementMetadata>), Error> {
     let id = if persistent {
         let id = conn.inner.next_statement_id;
@@ -47,6 +50,18 @@ async fn prepare(
 
     // flush and wait until we are re-ready
     conn.wait_until_ready().await?;
+
+    if bind_follows && id == StatementId::UNNAMED {
+        return match prepare_before_bind(conn, sql, &param_types, metadata).await {
+            Ok(metadata) => Ok((id, metadata)),
+            Err(error) => {
+                // after an error the server discards messages until a Sync; send it and
+                // drain to ReadyForQuery so the connection stays usable
+                let _ = conn.wait_until_ready().await;
+                Err(error)
+            }
+        };
+    }
 
     // next we send the PARSE command to the server
     conn.inner.stream.write_msg(Parse {
@@ -99,6 +114,85 @@ async fn prepare(
     };
 
     Ok((id, metadata))
+}
+
+/// Parses (and describes) the unnamed statement for a Bind that follows at once.
+///
+/// Ends with Flush, not Sync: Parse, Describe, Bind, Execute and the closing Sync then form one
+/// implicit transaction, which a pooler in transaction mode keeps on one server connection.
+/// After a Sync it may bind on another server, whose unnamed statement is not this one.
+async fn prepare_before_bind(
+    conn: &mut PgConnection,
+    sql: &str,
+    param_types: &[Oid],
+    metadata: Option<Arc<PgStatementMetadata>>,
+) -> Result<Arc<PgStatementMetadata>, Error> {
+    write_unnamed_parse(conn, sql, param_types, metadata.is_none()).await?;
+    conn.inner.stream.recv_expect::<ParseComplete>().await?;
+
+    if let Some(metadata) = metadata {
+        return Ok(metadata);
+    }
+
+    let parameters = recv_desc_params(conn).await?;
+    let rows = recv_desc_rows(conn).await?;
+
+    // looking up a type this connection has not seen is a query of its own, which would
+    // replace the unnamed statement: end this sequence, look the types up, then parse again
+    let known = |oid: &Oid| {
+        PgTypeInfo::try_from_oid(*oid).is_some() || conn.inner.cache_type_info.contains_key(oid)
+    };
+    let lookups = !parameters.types.iter().all(known)
+        || rows
+            .as_ref()
+            .is_some_and(|rows| !rows.fields.iter().all(|field| known(&field.data_type_id)));
+
+    if lookups {
+        conn.write_sync();
+        conn.wait_until_ready().await?;
+    }
+
+    let parameters = conn.handle_parameter_description(parameters).await?;
+    let (columns, column_names) = conn.handle_row_description(rows, true).await?;
+
+    if lookups {
+        conn.wait_until_ready().await?;
+        write_unnamed_parse(conn, sql, param_types, false).await?;
+        conn.inner.stream.recv_expect::<ParseComplete>().await?;
+    }
+
+    Ok(Arc::new(PgStatementMetadata {
+        parameters,
+        columns,
+        column_names: Arc::new(column_names),
+    }))
+}
+
+async fn write_unnamed_parse(
+    conn: &mut PgConnection,
+    sql: &str,
+    param_types: &[Oid],
+    describe: bool,
+) -> Result<(), Error> {
+    conn.inner.stream.write_msg(Parse {
+        param_types,
+        query: sql,
+        statement: StatementId::UNNAMED,
+    })?;
+
+    if describe {
+        conn.inner
+            .stream
+            .write_msg(message::Describe::Statement(StatementId::UNNAMED))?;
+    }
+
+    // ask for ParseComplete (and the description) without ending the implicit transaction
+    conn.inner.stream.write_msg(message::Flush)?;
+    conn.inner.pending_sync = true;
+
+    conn.inner.stream.flush().await?;
+
+    Ok(())
 }
 
 async fn recv_desc_params(conn: &mut PgConnection) -> Result<ParameterDescription, Error> {
@@ -163,6 +257,7 @@ impl PgConnection {
 
         // all SYNC messages will return a ReadyForQuery
         self.inner.pending_ready_for_query_count += 1;
+        self.inner.pending_sync = false;
     }
 
     async fn get_or_prepare<'a>(
@@ -173,6 +268,7 @@ impl PgConnection {
         // optional metadata that was provided by the user, this means they are reusing
         // a statement object
         metadata: Option<Arc<PgStatementMetadata>>,
+        bind_follows: bool,
     ) -> Result<(StatementId, Arc<PgStatementMetadata>), Error> {
         // With `unnamed_statements`, nothing is named and nothing enters the cache.
         let persistent = persistent && !self.inner.unnamed_statements;
@@ -181,7 +277,7 @@ impl PgConnection {
             return Ok((*statement).clone());
         }
 
-        let statement = prepare(self, sql, parameters, metadata, persistent).await?;
+        let statement = prepare(self, sql, parameters, metadata, persistent, bind_follows).await?;
 
         if persistent && self.inner.cache_statement.is_enabled() {
             if let Some((id, _)) = self.inner.cache_statement.insert(sql, statement.clone()) {
@@ -226,10 +322,24 @@ impl PgConnection {
                 )
             })?;
 
+            // with unnamed statements, Parse ends in Flush and Bind follows in the same sequence
+            let bind_follows = self.inner.unnamed_statements;
+
+            if bind_follows {
+                // type lookups are queries of their own: run them before Parse, not after
+                arguments.resolve_type_holes(self).await?;
+            }
+
             // prepare the statement if this our first time executing it
             // always return the statement ID here
             let (statement, metadata_) = self
-                .get_or_prepare(query, &arguments.types, persistent, metadata_opt)
+                .get_or_prepare(
+                    query,
+                    &arguments.types,
+                    persistent,
+                    metadata_opt,
+                    bind_follows,
+                )
                 .await?;
 
             metadata = metadata_;
@@ -237,8 +347,17 @@ impl PgConnection {
             // patch holes created during encoding
             arguments.apply_patches(self, &metadata.parameters).await?;
 
-            // consume messages till `ReadyForQuery` before bind and execute
-            self.wait_until_ready().await?;
+            if bind_follows {
+                // a Sync since Parse may have moved us to another server connection
+                if !self.inner.pending_sync {
+                    return Err(err_protocol!(
+                        "unnamed statement was synced before its Bind: {query:?}"
+                    ));
+                }
+            } else {
+                // consume messages till `ReadyForQuery` before bind and execute
+                self.wait_until_ready().await?;
+            }
 
             // bind to attach the arguments to the statement and create a portal
             self.inner.stream.write_msg(Bind {
@@ -456,7 +575,9 @@ impl<'c> Executor<'c> for &'c mut PgConnection {
         Box::pin(async move {
             self.wait_until_ready().await?;
 
-            let (_, metadata) = self.get_or_prepare(sql, parameters, true, None).await?;
+            let (_, metadata) = self
+                .get_or_prepare(sql, parameters, true, None, false)
+                .await?;
 
             Ok(PgStatement {
                 sql: Cow::Borrowed(sql),
@@ -475,7 +596,7 @@ impl<'c> Executor<'c> for &'c mut PgConnection {
         Box::pin(async move {
             self.wait_until_ready().await?;
 
-            let (stmt_id, metadata) = self.get_or_prepare(sql, &[], true, None).await?;
+            let (stmt_id, metadata) = self.get_or_prepare(sql, &[], true, None, false).await?;
 
             let nullable = self.get_nullable_for_columns(stmt_id, &metadata).await?;
 
