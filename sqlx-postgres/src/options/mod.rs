@@ -26,6 +26,7 @@ pub struct PgConnectOptions {
     pub(crate) ssl_client_cert: Option<CertificateInput>,
     pub(crate) ssl_client_key: Option<CertificateInput>,
     pub(crate) statement_cache_capacity: usize,
+    pub(crate) unnamed_statements: bool,
     pub(crate) application_name: Option<String>,
     pub(crate) log_settings: LogSettings,
     pub(crate) extra_float_digits: Option<Cow<'static, str>>,
@@ -86,6 +87,7 @@ impl PgConnectOptions {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or_default(),
             statement_cache_capacity: 100,
+            unnamed_statements: false,
             application_name: var("PGAPPNAME").ok(),
             extra_float_digits: Some("2".into()),
             log_settings: Default::default(),
@@ -344,6 +346,23 @@ impl PgConnectOptions {
     /// The default cache capacity is 100 statements.
     pub fn statement_cache_capacity(mut self, capacity: usize) -> Self {
         self.statement_cache_capacity = capacity;
+        self
+    }
+
+    /// Prepares every statement as the unnamed statement and caches none, whatever
+    /// [`Execute::persistent`][sqlx_core::executor::Execute::persistent] says.
+    ///
+    /// For a pooler in transaction mode (PgBouncer, Supavisor): a named statement
+    /// lives on one server connection, and the pooler may run this connection's
+    /// next transaction on another. Every execution then parses its statement again.
+    ///
+    /// `describe` cannot `EXPLAIN` an unnamed statement, so it fails for queries
+    /// whose column nullability it would infer that way. Leave this off for the
+    /// query macros.
+    ///
+    /// The default is `false`.
+    pub fn unnamed_statements(mut self, enabled: bool) -> Self {
+        self.unnamed_statements = enabled;
         self
     }
 
