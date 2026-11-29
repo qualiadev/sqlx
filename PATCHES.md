@@ -12,3 +12,11 @@ taken from the arguments: one implicit transaction, which a pooler in transactio
 mode (PgBouncer, Supavisor) keeps on one server connection, and one round trip.
 An argument with no type keeps Parse + Describe + Flush, then Bind + Execute + Sync.
 Off by default; off behaves as v0.8.6.
+
+## q/fix/pool-quiescent-release
+Status: not proposed upstream yet
+One commit. `PoolOptions::ping_quiescent_on_release(false)` takes a connection back
+without the release ping when Postgres reports it quiescent: nothing queued, nothing
+unanswered, no transaction open. Anything outstanding (a dropped transaction's ROLLBACK,
+a dropped query's rows, a failed statement) is still pinged. Off by default; off behaves
+as v0.8.6.
