@@ -355,6 +355,10 @@ impl<DB: Database> PoolOptions<DB> {
     /// transaction mode) otherwise keeps the connection out of the pool, and counted in its
     /// size, for good.
     ///
+    /// The bound covers the ping and the close after a failed one together: a close still
+    /// running at the deadline (over TLS it can wait on the silent peer) is abandoned, the
+    /// connection dropped without a graceful shutdown, and the slot freed.
+    ///
     /// Defaults to `None`: the ping waits as long as it takes.
     pub fn release_ping_timeout(mut self, timeout: impl Into<Option<Duration>>) -> Self {
         self.release_ping_timeout = timeout.into();

@@ -317,16 +317,25 @@ impl<DB: Database> Floating<DB, Live<DB>> {
         // returned to the pool; also of course, if it was dropped due to an error
         // this is simply a band-aid as SQLx-next connections should be able
         // to recover from cancellations
-        let ping = match self.guard.pool.options.release_ping_timeout {
+        let deadline = self
+            .guard
+            .pool
+            .options
+            .release_ping_timeout
+            .map(|timeout| Instant::now() + timeout);
+        let ping = match deadline {
             None => self.raw.ping().await,
-            Some(timeout) => crate::rt::timeout(timeout, self.raw.ping())
-                .await
-                .unwrap_or_else(|_| {
-                    Err(Error::Io(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "no answer to the release ping",
-                    )))
-                }),
+            Some(deadline) => crate::rt::timeout(
+                deadline.saturating_duration_since(Instant::now()),
+                self.raw.ping(),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "no answer to the release ping",
+                )))
+            }),
         };
         if let Err(error) = ping {
             tracing::warn!(
@@ -335,7 +344,21 @@ impl<DB: Database> Floating<DB, Live<DB>> {
             );
 
             // Connection is broken, don't try to gracefully close.
-            self.close_hard().await;
+            match deadline {
+                None => self.close_hard().await,
+                // The same deadline bounds the teardown: over TLS `close_hard` flushes first, and
+                // a rustls flush with nothing to write waits for the peer to send something, which
+                // a pooler that lost the answer never does. Past the deadline the future is dropped
+                // with the connection in it: its socket closes unflushed and its
+                // `DecrementSizeGuard` frees the slot.
+                Some(deadline) => {
+                    let _ = crate::rt::timeout(
+                        deadline.saturating_duration_since(Instant::now()),
+                        self.close_hard(),
+                    )
+                    .await;
+                }
+            }
             false
         } else {
             // if the connection is still viable, release it to the pool
