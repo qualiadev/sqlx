@@ -196,8 +196,18 @@ impl Connection for PgConnection {
         // self.execute("/* SQLx ping */").map_ok(|_| ()).boxed()
 
         Box::pin(async move {
-            // The simplest call-and-response that's possible.
-            self.write_sync();
+            // Behind a transaction pooler (`unnamed_statements`), work already outstanding (a
+            // dropped transaction's ROLLBACK, a cancelled call's answer, an unbound Parse) ends
+            // in its own ReadyForQuery, and reading it is the round trip. A Sync behind it would
+            // put a second ReadyForQuery in the same exchange, and a pooler that hands the
+            // backend on at the first (Supavisor before 2.10) never forwards the second: the
+            // ping would wait forever.
+            let outstanding =
+                self.inner.pending_ready_for_query_count > 0 || self.inner.pending_sync;
+            if !(self.inner.unnamed_statements && outstanding) {
+                // The simplest call-and-response that's possible.
+                self.write_sync();
+            }
             self.wait_until_ready().await
         })
     }

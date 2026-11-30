@@ -317,7 +317,18 @@ impl<DB: Database> Floating<DB, Live<DB>> {
         // returned to the pool; also of course, if it was dropped due to an error
         // this is simply a band-aid as SQLx-next connections should be able
         // to recover from cancellations
-        if let Err(error) = self.raw.ping().await {
+        let ping = match self.guard.pool.options.release_ping_timeout {
+            None => self.raw.ping().await,
+            Some(timeout) => crate::rt::timeout(timeout, self.raw.ping())
+                .await
+                .unwrap_or_else(|_| {
+                    Err(Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "no answer to the release ping",
+                    )))
+                }),
+        };
+        if let Err(error) = ping {
             tracing::warn!(
                 %error,
                 "error occurred while testing the connection on-release",

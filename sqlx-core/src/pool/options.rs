@@ -45,6 +45,7 @@ use std::time::{Duration, Instant};
 pub struct PoolOptions<DB: Database> {
     pub(crate) test_before_acquire: bool,
     pub(crate) ping_quiescent_on_release: bool,
+    pub(crate) release_ping_timeout: Option<Duration>,
     pub(crate) after_connect: Option<
         Arc<
             dyn Fn(&mut DB::Connection, PoolConnectionMetadata) -> BoxFuture<'_, Result<(), Error>>
@@ -96,6 +97,7 @@ impl<DB: Database> Clone for PoolOptions<DB> {
         PoolOptions {
             test_before_acquire: self.test_before_acquire,
             ping_quiescent_on_release: self.ping_quiescent_on_release,
+            release_ping_timeout: self.release_ping_timeout,
             after_connect: self.after_connect.clone(),
             before_acquire: self.before_acquire.clone(),
             after_release: self.after_release.clone(),
@@ -150,6 +152,7 @@ impl<DB: Database> PoolOptions<DB> {
             after_release: None,
             test_before_acquire: true,
             ping_quiescent_on_release: true,
+            release_ping_timeout: None,
             // A production application will want to set a higher limit than this.
             max_connections: 10,
             min_connections: 0,
@@ -344,6 +347,23 @@ impl<DB: Database> PoolOptions<DB> {
     /// Get whether `ping_quiescent_on_release` is currently set.
     pub fn get_ping_quiescent_on_release(&self) -> bool {
         self.ping_quiescent_on_release
+    }
+
+    /// How long the ping that takes a connection back may wait for its answer. Past it the
+    /// connection is closed, as one that failed the ping is, and its slot is free again. A
+    /// pooler that loses the answer (Supavisor before 2.10 drops a second ReadyForQuery in
+    /// transaction mode) otherwise keeps the connection out of the pool, and counted in its
+    /// size, for good.
+    ///
+    /// Defaults to `None`: the ping waits as long as it takes.
+    pub fn release_ping_timeout(mut self, timeout: impl Into<Option<Duration>>) -> Self {
+        self.release_ping_timeout = timeout.into();
+        self
+    }
+
+    /// Get the `release_ping_timeout` currently set.
+    pub fn get_release_ping_timeout(&self) -> Option<Duration> {
+        self.release_ping_timeout
     }
 
     /// If set to `true`, calls to `acquire()` are fair and connections  are issued
@@ -617,6 +637,7 @@ impl<DB: Database> Debug for PoolOptions<DB> {
             .field("idle_timeout", &self.idle_timeout)
             .field("test_before_acquire", &self.test_before_acquire)
             .field("ping_quiescent_on_release", &self.ping_quiescent_on_release)
+            .field("release_ping_timeout", &self.release_ping_timeout)
             .finish()
     }
 }

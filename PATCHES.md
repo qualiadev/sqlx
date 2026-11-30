@@ -20,3 +20,15 @@ without the release ping when Postgres reports it quiescent: nothing queued, not
 unanswered, no transaction open. Anything outstanding (a dropped transaction's ROLLBACK,
 a dropped query's rows, a failed statement) is still pinged. Off by default; off behaves
 as v0.8.6.
+
+## q/fix/pool-release-one-sync
+Status: not proposed upstream yet
+One commit. Behind a transaction pooler a ping must not put a second ReadyForQuery behind
+work already outstanding: Supavisor before 2.10 checks the backend in at the first idle
+ReadyForQuery of a write and drops the rest, so a dropped transaction's ROLLBACK plus the
+release ping's Sync, or a cancelled call's answer plus that Sync, left the ping waiting
+forever and the connection counted in the pool's size for good. With
+`PgConnectOptions::unnamed_statements` on, `ping` writes its Sync only when nothing is
+outstanding; otherwise reading what is outstanding is the round trip.
+`PoolOptions::release_ping_timeout` bounds the release ping: past it the connection is
+closed and its slot freed. Both off by default; off behaves as v0.8.6.
